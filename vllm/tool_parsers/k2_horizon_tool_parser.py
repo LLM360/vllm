@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from typing import Any
 
 import regex as re
-from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -16,10 +15,7 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
-    ChatCompletionRequest,
-)
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
@@ -27,7 +23,6 @@ from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
     extract_types_from_schema,
-    find_tool_name,
     find_tool_properties,
     partial_tag_overlap,
 )
@@ -180,31 +175,11 @@ class K2HorizonToolParser(ToolParser):
         return coerce_to_schema_type(raw_value, target_types)
 
     @staticmethod
-    def _named_tool(request: ToolParserRequest) -> str | None:
-        tool_choice = request.tool_choice
-        if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-            return tool_choice.function.name
-        if isinstance(tool_choice, (ToolChoiceFunction, ToolChoiceCustom)):
-            return tool_choice.name
-        return None
-
-    @classmethod
-    def _validate_tool_name(
-        cls,
-        name: Any,
-        request: ToolParserRequest,
-    ) -> str:
-        if (
-            not isinstance(name, str)
-            or not name
-            or any(char.isspace() for char in name)
-        ):
+    def _validate_tool_name(name: Any) -> str:
+        # A well-formed call to a tool the request did not offer is still
+        # returned as a tool call, so the client can answer it with an error.
+        if not isinstance(name, str) or not name or any(c.isspace() for c in name):
             raise ValueError("IFM tool call has an invalid function name.")
-        if request.tools and not find_tool_name(request.tools, name):
-            raise ValueError(f"Unknown IFM tool name: {name}.")
-        named_tool = cls._named_tool(request)
-        if named_tool is not None and name != named_tool:
-            raise ValueError(f"Unexpected IFM tool name: {name}.")
         return name
 
     @classmethod
@@ -217,7 +192,7 @@ class K2HorizonToolParser(ToolParser):
         if not isinstance(raw_call, dict):
             raise ValueError("IFM JSON tool call must be an object.")
 
-        name = cls._validate_tool_name(raw_call.get("name"), request)
+        name = cls._validate_tool_name(raw_call.get("name"))
         arguments = raw_call.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ValueError("IFM JSON tool-call arguments must be an object.")
@@ -240,10 +215,10 @@ class K2HorizonToolParser(ToolParser):
         if first_arg == -1:
             if any(marker in body for marker in cls._ARG_MARKERS):
                 raise ValueError("Malformed IFM XML argument tags.")
-            name = cls._validate_tool_name(body.strip(), request)
+            name = cls._validate_tool_name(body.strip())
             return name, {}
 
-        name = cls._validate_tool_name(body[:first_arg].strip(), request)
+        name = cls._validate_tool_name(body[:first_arg].strip())
         properties = find_tool_properties(request.tools, name)
         arguments: dict[str, Any] = {}
         position = first_arg
