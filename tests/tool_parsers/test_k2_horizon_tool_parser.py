@@ -8,7 +8,6 @@ import pytest
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.tool_parsers import ToolParserManager
 from vllm.tool_parsers.k2_horizon_tool_parser import K2HorizonToolParser
@@ -234,21 +233,45 @@ def test_auto_required_and_named_use_ifm_parser(tokenizer, tool_choice):
     assert json.loads(tool_calls[0].arguments) == {"enabled": True}
 
 
-def test_unknown_or_wrong_named_tool_fails_closed(tokenizer):
-    named_request = _request(
-        "json", {"type": "function", "function": {"name": "lookup"}}
-    )
-    parser = K2HorizonToolParser(tokenizer, named_request.tools)
+@pytest.mark.parametrize(
+    ("tool_request", "call", "expected"),
+    [
+        (
+            _request("json"),
+            _json_call("read_file", {"path": "/etc/hosts"}),
+            ("read_file", {"path": "/etc/hosts"}),
+        ),
+        (
+            _request(),
+            _xml_call("read_file", [("path", "/etc/hosts")]),
+            ("read_file", {"path": "/etc/hosts"}),
+        ),
+        (
+            _request("json", {"type": "function", "function": {"name": "lookup"}}),
+            _json_call("ping", {}),
+            ("ping", {}),
+        ),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_call_to_tool_not_offered_stays_a_tool_call(
+    tokenizer, tool_request, call, expected, streaming
+):
+    """An unknown or non-named tool must reach the client as a tool call it can
+    reject, not as raw markup in content that ends an agent loop."""
+    parser = K2HorizonToolParser(tokenizer, tool_request.tools)
 
-    unknown = parser.extract_tool_calls(
-        _group(_json_call("missing", {})), _request("json")
-    )
-    wrong_named = parser.extract_tool_calls(
-        _group(_json_call("ping", {})), named_request
-    )
-
-    assert not unknown.tools_called
-    assert not wrong_named.tools_called
+    if streaming:
+        content, calls = _collect_stream(parser, tool_request, _group(call))
+        assert content == ""
+        assert calls == [expected]
+    else:
+        result = parser.extract_tool_calls(_group(call), tool_request)
+        assert result.tools_called
+        assert result.content is None
+        name, arguments = expected
+        assert result.tool_calls[0].function.name == name
+        assert json.loads(result.tool_calls[0].function.arguments) == arguments
 
 
 @pytest.mark.parametrize(
@@ -317,14 +340,3 @@ def test_whitespace_only_surrounding_content_is_not_preserved(tokenizer):
 def test_tool_parser_registered():
     assert ToolParserManager.get_tool_parser("k2_horizon") is K2HorizonToolParser
     assert K2HorizonToolParser.supports_required_and_named is False
-
-
-def test_named_tool_resolves_custom_choice():
-    # Custom tools ride the function shim; a ToolChoiceCustom must resolve to
-    # its name like ToolChoiceFunction does.
-    request = ResponsesRequest(
-        input="hi",
-        tools=[{"type": "custom", "name": "emit_command"}],
-        tool_choice={"type": "custom", "name": "emit_command"},
-    )
-    assert K2HorizonToolParser._named_tool(request) == "emit_command"
